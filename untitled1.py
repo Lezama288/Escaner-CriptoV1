@@ -170,7 +170,7 @@ with st.sidebar.expander("🔔 Alertas a Telegram (Opcional)"):
   umbral_alerta = st.slider("Enviar si Confluencia >=", 60, 95, 78)
 
 
-# --- FUNCIONES DE CÁLCULO INSTITUCIONAL (VWAP, FVG/OB, POC, MACD) ---
+# --- FUNCIONES DE CÁLCULO INSTITUCIONAL (VWAP, FVG/OB, POC, MACD, SQUEEZE) ---
 def enviar_alerta_telegram(token, chat_id, mensaje):
   if not token or not chat_id:
     return
@@ -192,14 +192,28 @@ def calcular_macd_hist(df):
   return hist.iloc[-1]
 
 
-def calcular_vwap(df):
-  """Calcula el VWAP (Volume Weighted Average Price) institucional."""
+def calcular_vwap_diario(df):
+  """Calcula el VWAP reiniciado por sesión diaria (UTC)."""
   try:
-    typical_price = (df["high"] + df["low"] + df["close"]) / 3
-    vwap = (typical_price * df["volume"]).cumsum() / df["volume"].cumsum()
-    return round(vwap.iloc[-1], 4)
+    df_temp = df.copy()
+    df_temp["fecha"] = pd.to_datetime(
+        df_temp["timestamp"], unit="ms", utc=True
+    ).dt.date
+    ultima_fecha = df_temp["fecha"].iloc[-1]
+    df_sesion = df_temp[df_temp["fecha"] == ultima_fecha].copy()
+
+    if df_sesion.empty or df_sesion["volume"].sum() == 0:
+      df_sesion = df_temp.tail(24)
+
+    typical_price = (
+        df_sesion["high"] + df_sesion["low"] + df_sesion["close"]
+    ) / 3
+    vwap = (typical_price * df_sesion["volume"]).sum() / df_sesion[
+        "volume"
+    ].sum()
+    return round(float(vwap), 4)
   except Exception:
-    return df["close"].iloc[-1]
+    return round(float(df["close"].iloc[-1]), 4)
 
 
 def detectar_fvg_y_ob(df, direccion):
@@ -208,48 +222,84 @@ def detectar_fvg_y_ob(df, direccion):
     close_actual = df["close"].iloc[-1]
     if "Short" in direccion:
       fvg_zona = df["high"].rolling(5).max().iloc[-2]
-      return round(fvg_zona, 4)
+      return round(float(fvg_zona), 4)
     else:
       fvg_zona = df["low"].rolling(5).min().iloc[-2]
-      return round(fvg_zona, 4)
+      return round(float(fvg_zona), 4)
   except Exception:
-    return close_actual
+    return round(float(close_actual), 4)
 
 
 def calcular_perfil_volumen_ponderado(df):
-  """Calcula el Punto de Control (POC) ponderado por precio típico y volumen"""
+  """Calcula el Punto de Control (POC) sin mutar el DataFrame original."""
   try:
     if len(df) == 0:
-      return 0
-    precio_min, precio_max = df["low"].min(), df["high"].max()
+      return 0.0
+    df_temp = df.copy()
+    precio_min, precio_max = df_temp["low"].min(), df_temp["high"].max()
     if precio_min == precio_max:
-      return df["close"].iloc[-1]
+      return round(float(df_temp["close"].iloc[-1]), 4)
 
-    bins = np.linspace(precio_min, precio_max, 20)
-    typical_price = (df["high"] + df["low"] + df["close"]) / 3
-    df["bin"] = pd.cut(typical_price, bins=bins, include_lowest=True)
+    bins = np.linspace(precio_min, precio_max, 24)
+    typical_price = (df_temp["high"] + df_temp["low"] + df_temp["close"]) / 3
+    df_temp["bin"] = pd.cut(typical_price, bins=bins, include_lowest=True)
 
-    vol_por_bin = df.groupby("bin", observed=False)["volume"].sum()
+    vol_por_bin = df_temp.groupby("bin", observed=False)["volume"].sum()
     if vol_por_bin.empty or vol_por_bin.max() == 0:
-      return df["close"].iloc[-1]
+      return round(float(df_temp["close"].iloc[-1]), 4)
 
     poc_bin = vol_por_bin.idxmax()
     poc_precio = (poc_bin.left + poc_bin.right) / 2
-    return round(poc_precio, 4)
+    return round(float(poc_precio), 4)
   except Exception:
-    return df["close"].iloc[-1]
+    return round(float(df["close"].iloc[-1]), 4)
+
+
+def detectar_compresion_y_volumen(df_15m):
+  """Detecta compresión de Bollinger (Squeeze) y volumen relativo (RVOL) en 15m."""
+  try:
+    close = df_15m["close"]
+    sma = close.rolling(20).mean()
+    std = close.rolling(20).std()
+    bb_width = (4 * std) / sma
+
+    ancho_actual = bb_width.iloc[-1]
+    ancho_percentil_25 = bb_width.tail(60).quantile(0.25)
+    en_compresion = ancho_actual <= ancho_percentil_25
+
+    vol_promedio = df_15m["volume"].iloc[-21:-1].mean()
+    rvol = (
+        df_15m["volume"].iloc[-1] / vol_promedio if vol_promedio > 0 else 1.0
+    )
+
+    if en_compresion and rvol >= 1.3:
+      estado = "🔥 Pre-Ruptura"
+      bonus = 8
+    elif en_compresion:
+      estado = "⚡ Compresión"
+      bonus = 5
+    elif rvol >= 1.8:
+      estado = "📊 Vol. Alto"
+      bonus = 4
+    else:
+      estado = "Normal"
+      bonus = 0
+
+    return estado, round(float(rvol), 2), bonus
+  except Exception:
+    return "Normal", 1.0, 0
 
 
 async def analizar_simbolo(exchange, symbol, semaphore, direccion, vol_24h=0):
   async with semaphore:
     try:
       v_15m, v_1h, v_4h = await asyncio.gather(
-          exchange.fetch_ohlcv(symbol, timeframe="15m", limit=50),
-          exchange.fetch_ohlcv(symbol, timeframe="1h", limit=50),
-          exchange.fetch_ohlcv(symbol, timeframe="4h", limit=50),
+          exchange.fetch_ohlcv(symbol, timeframe="15m", limit=150),
+          exchange.fetch_ohlcv(symbol, timeframe="1h", limit=150),
+          exchange.fetch_ohlcv(symbol, timeframe="4h", limit=150),
       )
 
-      if len(v_15m) < 35 or len(v_1h) < 35 or len(v_4h) < 35:
+      if len(v_15m) < 50 or len(v_1h) < 50 or len(v_4h) < 50:
         return None
 
       df_15m = pd.DataFrame(
@@ -266,20 +316,23 @@ async def analizar_simbolo(exchange, symbol, semaphore, direccion, vol_24h=0):
       precio_anterior = df_1h["close"].iloc[-2]
       cambio_1h = ((precio_actual - precio_anterior) / precio_anterior) * 100
 
+      # RSI (1h)
       close_1h = df_1h["close"]
       delta = close_1h.diff()
       gain = delta.where(delta > 0, 0).rolling(14).mean()
       loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
-      rs = gain / loss
+      rs = gain / loss.replace(0, np.nan)
       rsi_series = 100 - (100 / (1 + rs))
       rsi_actual = rsi_series.iloc[-1] if not rsi_series.empty else 50.0
 
+      # Bandas de Bollinger (1h)
       sma_20 = close_1h.rolling(20).mean()
       std_20 = close_1h.rolling(20).std()
       upper = (sma_20 + (2 * std_20)).iloc[-1]
       lower = (sma_20 - (2 * std_20)).iloc[-1]
       sma = sma_20.iloc[-1]
 
+      # MACD Multi-Temporal
       macd_15m = calcular_macd_hist(df_15m)
       macd_1h = calcular_macd_hist(df_1h)
       macd_4h = calcular_macd_hist(df_4h)
@@ -290,6 +343,7 @@ async def analizar_simbolo(exchange, symbol, semaphore, direccion, vol_24h=0):
       alcista_1h = precio_actual > sma
       alcista_4h = precio_actual > df_4h["close"].rolling(20).mean().iloc[-1]
 
+      # Puntuación base alcista (0 a 100)
       puntos_alcistas = 50
       puntos_alcistas += 8 if alcista_4h else -8
       puntos_alcistas += 6 if alcista_1h else -6
@@ -311,7 +365,19 @@ async def analizar_simbolo(exchange, symbol, semaphore, direccion, vol_24h=0):
         elif rsi_actual > 70:
           puntos_alcistas -= 6
 
-      prob_subir = max(0, min(100, int(puntos_alcistas)))
+      # Detección de compresión y volumen en 15m
+      estado_compresion, rvol_15m, bonus_compresion = (
+          detectar_compresion_y_volumen(df_15m)
+      )
+
+      # Confluencia direccional (se adapta a Long o Short)
+      es_short = "Short" in direccion
+      if es_short:
+        score_direccional = (100 - puntos_alcistas) + bonus_compresion
+      else:
+        score_direccional = puntos_alcistas + bonus_compresion
+
+      confluencia_num = max(0, min(100, int(score_direccional)))
       conteo_tendencia = sum([alcista_15m, alcista_1h, alcista_4h])
 
       if conteo_tendencia == 3:
@@ -323,11 +389,11 @@ async def analizar_simbolo(exchange, symbol, semaphore, direccion, vol_24h=0):
       else:
         tendencia_txt = "Bajista Fuerte"
 
-      poc = calcular_perfil_volumen_ponderado(df_1h)
-      vwap = calcular_vwap(df_1h)
+      poc = calcular_perfil_volumen_ponderado(df_1h.tail(72))
+      vwap = calcular_vwap_diario(df_1h)
       fvg_ob = detectar_fvg_y_ob(df_1h, direccion)
 
-      if "Short" in direccion:
+      if es_short:
         limit_entry = round(max(poc, vwap, fvg_ob, upper * 1.002), 4)
         stop_loss = round(max(upper * 1.01, limit_entry * 1.02), 4)
         riesgo = stop_loss - limit_entry
@@ -342,11 +408,15 @@ async def analizar_simbolo(exchange, symbol, semaphore, direccion, vol_24h=0):
         riesgo = limit_entry - stop_loss
         if riesgo <= 0:
           stop_loss = round(limit_entry * 0.97, 4)
-          riesgo = stop_loss - stop_loss
+          riesgo = limit_entry - stop_loss
         take_profit = round(limit_entry + (riesgo * 2.0), 4)
 
-      vol_compra = df_1h[df_1h["close"] >= df_1h["open"]]["volume"].sum()
-      vol_venta = df_1h[df_1h["close"] < df_1h["open"]]["volume"].sum()
+      vol_compra = df_1h.tail(24)[
+          df_1h.tail(24)["close"] >= df_1h.tail(24)["open"]
+      ]["volume"].sum()
+      vol_venta = df_1h.tail(24)[
+          df_1h.tail(24)["close"] < df_1h.tail(24)["open"]
+      ]["volume"].sum()
 
       return {
           "Cripto": symbol.split(":")[0],
@@ -355,20 +425,21 @@ async def analizar_simbolo(exchange, symbol, semaphore, direccion, vol_24h=0):
           "Volumen 24h ($)": round(vol_24h, 0),
           "Cambio_1h": round(cambio_1h, 2),
           "Tendencia (3T)": tendencia_txt,
+          "Radar 15m": f"{estado_compresion} ({rvol_15m}x)",
           "POC (Vol)": poc,
           "VWAP": vwap,
           "FVG/OB": fvg_ob,
-          "Prob_Subir_Num": prob_subir,
-          "Prob. Subir": f"{prob_subir}%",
+          "Confluencia_Num": confluencia_num,
+          "Confluencia": f"{confluencia_num}%",
           "Stop Loss ($)": stop_loss,
           "Take Profit ($)": take_profit,
           "MACD 15m": "🟢 Alcista" if macd_15m > 0 else "🔴 Bajista",
           "MACD 1h": "🟢 Alcista" if macd_1h > 0 else "🔴 Bajista",
           "MACD 4h": "🟢 Alcista" if macd_4h > 0 else "🔴 Bajista",
-          "RSI (1h)": round(rsi_actual, 1),
+          "RSI (1h)": round(rsi_actual, 1) if not np.isnan(rsi_actual) else 50.0,
           "vol_compra": vol_compra,
           "vol_venta": vol_venta,
-          "raw_df": df_1h,
+          "raw_df": df_1h.tail(72).reset_index(drop=True),
       }
     except Exception:
       return None
@@ -447,8 +518,8 @@ async def _ejecutar_escaneo_async(simbolos_custom, direccion, vol_min):
 
     def ordenar_btc_primero(x):
       if "BTC" in x["Cripto"]:
-        return (-1, -x["Prob_Subir_Num"])
-      return (0, -x["Prob_Subir_Num"])
+        return (-1, -x["Confluencia_Num"])
+      return (0, -x["Confluencia_Num"])
 
     resultados_validos.sort(key=ordenar_btc_primero)
     return resultados_validos
@@ -460,12 +531,7 @@ async def _ejecutar_escaneo_async(simbolos_custom, direccion, vol_min):
 @st.cache_data(ttl=120, show_spinner=False)
 def obtener_datos_cacheados(simbolos_tuple, direccion, vol_min):
   simbolos_list = list(simbolos_tuple) if simbolos_tuple else None
-  try:
-    loop = asyncio.get_event_loop()
-  except RuntimeError:
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-  return loop.run_until_complete(
+  return asyncio.run(
       _ejecutar_escaneo_async(simbolos_list, direccion, vol_min)
   )
 
@@ -475,7 +541,7 @@ st.markdown(
     f"""
     <div class="top-banner">
         <h2>📊 TERMINAL FUTUROS PRO (OKX) — MODO PLAN ({direccion_trading.upper()})</h2>
-        <span style="font-size: 0.85rem; opacity: 0.9;">Exchange: OKX Futures | SMC (VWAP + FVG/OB + POC)</span>
+        <span style="font-size: 0.85rem; opacity: 0.9;">Exchange: OKX Futures | SMC (VWAP + FVG/OB + POC + Radar 15m)</span>
     </div>
 """,
     unsafe_allow_html=True,
@@ -516,16 +582,20 @@ if btn_escanear:
         if activar_telegram and tg_token and tg_chat_id:
           alertas_enviadas = 0
           for r in destacados:
-            if "BTC" not in r["Cripto"] and r["Prob_Subir_Num"] >= umbral_alerta:
+            if (
+                "BTC" not in r["Cripto"]
+                and r["Confluencia_Num"] >= umbral_alerta
+            ):
               msg = (
                   f"🚨 *ALERTA INSTITUCIONAL (OKX)*\n\n"
                   f"🪙 *Activo:* {r['Cripto']}\n"
                   f"🎯 *Plan:* {direccion_trading}\n"
+                  f"📡 *Radar 15m:* {r['Radar 15m']}\n"
                   f"💰 *Precio Actual:* ${r['Precio ($)']}\n"
                   f"📌 *Entrada Limit (SMC):* ${r['Precio Limit ($)']}\n"
                   f"🎯 *POC:* ${r['POC (Vol)']}\n"
                   f"🌊 *VWAP:* ${r['VWAP']}\n"
-                  f"⚡ *Confluencia:* {r['Prob. Subir']}\n"
+                  f"⚡ *Confluencia:* {r['Confluencia']}\n"
                   f"🛡️ *Stop Loss:* ${r['Stop Loss ($)']}\n"
                   f"🚀 *Take Profit:* ${r['Take Profit ($)']}\n\n"
                   f"📈 *MACD Multi-Temporal:*\n"
@@ -631,8 +701,8 @@ if "destacados" in st.session_state and st.session_state["destacados"]:
         f"""
         <div class="kpi-card card-pink">
             <div class="kpi-title">⚡ ÍNDICE DE CONFLUENCIA</div>
-            <div class="kpi-value">{crypto_data['Prob. Subir']}</div>
-            <div class="kpi-sub">RSI (1h): {crypto_data['RSI (1h)']} pts | {direccion_trading}</div>
+            <div class="kpi-value">{crypto_data['Confluencia']}</div>
+            <div class="kpi-sub">Radar: {crypto_data['Radar 15m']} | RSI: {crypto_data['RSI (1h)']}</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -870,7 +940,7 @@ if "destacados" in st.session_state and st.session_state["destacados"]:
       fig_donut1 = go.Figure(
           data=[
               go.Pie(
-                  labels=["Volumen Comprador (1h)", "Volumen Vendedor (1h)"],
+                  labels=["Volumen Comprador (24h)", "Volumen Vendedor (24h)"],
                   values=[crypto_data["vol_compra"], crypto_data["vol_venta"]],
                   hole=0.55,
                   marker_colors=["#26a69a", "#ef5350"],
@@ -891,14 +961,14 @@ if "destacados" in st.session_state and st.session_state["destacados"]:
     with c_don2:
       top_5 = sorted(
           st.session_state["destacados"],
-          key=lambda x: x["Prob_Subir_Num"],
+          key=lambda x: x["Confluencia_Num"],
           reverse=True,
       )[:5]
       fig_donut2 = go.Figure(
           data=[
               go.Pie(
                   labels=[x["Cripto"] for x in top_5],
-                  values=[x["Prob_Subir_Num"] for x in top_5],
+                  values=[x["Confluencia_Num"] for x in top_5],
                   hole=0.55,
                   marker_colors=[
                       "#29b6f6",
@@ -925,7 +995,7 @@ if "destacados" in st.session_state and st.session_state["destacados"]:
     st.markdown("### 📋 Resumen de Contratos de Futuros OKX (BTC Primero)")
     columnas_excluir = [
         "raw_df",
-        "Prob_Subir_Num",
+        "Confluencia_Num",
         "vol_compra",
         "vol_venta",
         "Cambio_1h",
@@ -941,9 +1011,9 @@ if "destacados" in st.session_state and st.session_state["destacados"]:
         df_visible,
         use_container_width=True,
         column_config={
-            "Prob. Subir": st.column_config.ProgressColumn(
-                "Prob. Subir",
-                help="Puntuación técnica en 15m, 1h y 4h",
+            "Confluencia": st.column_config.ProgressColumn(
+                f"Confluencia ({direccion_trading.split()[1]})",
+                help="Puntuación técnica direccional en 15m, 1h y 4h + Radar 15m",
                 format="%s",
                 min_value=0,
                 max_value=100,
@@ -966,17 +1036,18 @@ if "destacados" in st.session_state and st.session_state["destacados"]:
     )
 
     df_limit = pd.DataFrame(st.session_state["destacados"])
-    df_limit = df_limit[df_limit["Prob_Subir_Num"] >= 70]
-    df_limit = df_limit.sort_values(by="Prob_Subir_Num", ascending=False)
+    df_limit = df_limit[df_limit["Confluencia_Num"] >= 70]
+    df_limit = df_limit.sort_values(by="Confluencia_Num", ascending=False)
 
     if not df_limit.empty:
       columnas_limit = [
           "Cripto",
           "Precio ($)",
           "Precio Limit ($)",
+          "Radar 15m",
           "VWAP",
           "POC (Vol)",
-          "Prob. Subir",
+          "Confluencia",
           "Stop Loss ($)",
           "Take Profit ($)",
       ]
@@ -986,7 +1057,7 @@ if "destacados" in st.session_state and st.session_state["destacados"]:
           df_limit_view,
           use_container_width=True,
           column_config={
-              "Prob. Subir": st.column_config.ProgressColumn(
+              "Confluencia": st.column_config.ProgressColumn(
                   "Confluencia",
                   format="%s",
                   min_value=0,
